@@ -1,0 +1,93 @@
+name: Tests and dependency audit
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install locked binary wheels in isolated environment
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --index-url https://pypi.org/simple --only-binary=:all: --require-hashes -r requirements.lock
+          .venv/bin/python -m pip check
+      - name: Tests and license metadata
+        run: |
+          .venv/bin/python -m compileall -q anomaly_detection tests
+          .venv/bin/python -m unittest discover -s tests -v
+          .venv/bin/python - <<'PY'
+          import importlib.metadata as m
+          for name in ('numpy','scipy','scikit-learn','joblib','threadpoolctl'):
+              d=m.distribution(name)
+              print(name, d.version, d.metadata.get('License-Expression') or [c for c in d.metadata.get_all('Classifier', []) if c.startswith('License ::')])
+              assert any('LICENSE' in str(p).upper() or 'COPYING' in str(p).upper() for p in d.files or []), name
+          PY
+      - name: Offline report and Chromium smoke
+        run: |
+          report_dir="$RUNNER_TEMP/p09-report"
+          .venv/bin/python -m anomaly_detection.report --output "$report_dir"
+          browser="$(command -v google-chrome || command -v chromium)"
+          "$browser" --headless --no-sandbox --disable-gpu --disable-background-networking --no-first-run --user-data-dir="$RUNNER_TEMP/p09-browser" --window-size=1366,2000 --dump-dom "file://$report_dir/index.html" > "$RUNNER_TEMP/p09-dom.html"
+          grep -q 'Model comparison' "$RUNNER_TEMP/p09-dom.html"
+          grep -q 'Recall by injected pattern' "$RUNNER_TEMP/p09-dom.html"
+          test "$(grep -o '<svg ' "$RUNNER_TEMP/p09-dom.html" | wc -l)" -eq 2
+          "$browser" --headless --no-sandbox --disable-gpu --disable-background-networking --no-first-run --user-data-dir="$RUNNER_TEMP/p09-browser" --window-size=1366,2000 --screenshot="$RUNNER_TEMP/p09-report.png" "file://$report_dir/index.html"
+          test -s "$RUNNER_TEMP/p09-report.png"
+      - name: Audit locked runtime
+        run: |
+          python -m venv .audit-venv
+          .audit-venv/bin/python -m pip install --index-url https://pypi.org/simple pip-audit==2.10.1
+          .audit-venv/bin/pip-audit --strict --require-hashes -r requirements.lock
+
+  notebook:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install locked notebook environment
+        run: |
+          python -m venv .venv-notebook
+          .venv-notebook/bin/python -m pip install --index-url https://pypi.org/simple --only-binary=:all: --require-hashes -r requirements-notebook.lock
+          .venv-notebook/bin/python -m pip check
+      - name: Execute notebook using private venv kernel
+        run: |
+          .venv-notebook/bin/python -m ipykernel install --prefix "$PWD/.venv-notebook" --name p09-anomaly
+          JUPYTER_PATH="$PWD/.venv-notebook/share/jupyter" .venv-notebook/bin/python scripts/execute_notebook.py --output "$RUNNER_TEMP/p09-executed.ipynb"
+          git diff --exit-code -- notebooks/analysis.ipynb
+      - name: Notebook license inventory
+        run: |
+          .venv-notebook/bin/python - <<'PY'
+          import importlib.metadata as m
+          from pathlib import Path
+          for line in Path('requirements-notebook.lock').read_text().splitlines():
+              name=line.split('==')[0]
+              d=m.distribution(name)
+              print(name, d.version, d.metadata.get('License-Expression') or d.metadata.get('License') or [c for c in d.metadata.get_all('Classifier', []) if c.startswith('License ::')], 'license_files=',sum('LICENSE' in str(p).upper() or 'COPYING' in str(p).upper() for p in d.files or []))
+          # Verify the three previously incomplete metadata rows against installed license texts.
+          for name, marker in {'asttokens':'Apache License', 'psutil':'BSD 3-Clause License', 'tzdata':'Apache Software License 2.0'}.items():
+              d=m.distribution(name)
+              files=[p for p in d.files or [] if 'LICENSE' in str(p).upper() or 'COPYING' in str(p).upper()]
+              assert any(marker in d.locate_file(p).read_text(encoding='utf-8',errors='replace') for p in files), name
+              print(name, d.version, 'license text verified:', marker)
+          PY
+      - name: Audit locked notebook environment
+        run: |
+          python -m venv .audit-venv
+          .audit-venv/bin/python -m pip install --index-url https://pypi.org/simple pip-audit==2.10.1
+          .audit-venv/bin/pip-audit --strict --require-hashes -r requirements-notebook.lock
